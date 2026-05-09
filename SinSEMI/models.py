@@ -150,7 +150,7 @@ class MultiScaleGaussianDiffusion(nn.Module):
             *,
             n_scales,
             image_sizes,
-            scale_losses=None,
+            sigma=0.35,
             loss_type='l2',
             device=None,
     ):
@@ -160,11 +160,13 @@ class MultiScaleGaussianDiffusion(nn.Module):
         self.image_sizes = list(image_sizes)
         self.denoise_fn = denoise_fn
         self.loss_type = loss_type
+        self.sigma = sigma
 
         self.input_paths = []
         self.ds_list = []
         self.data_list = []
-        self.num_timesteps_trained = [100] * (n_scales - 1) if scale_losses is not None else []
+        # Uniform per-scale weighting; multinomial sampler covers all N scales (paper eq. 3).
+        self.num_timesteps_trained = [100] * n_scales
 
         for i in range(n_scales):
             self.input_paths.append(folder + 'scale_' + str(i))
@@ -196,7 +198,7 @@ class MultiScaleGaussianDiffusion(nn.Module):
             step_tensor = torch.full((xt.shape[0],), t, device=self.device).float()
             with torch.no_grad():
                 out = self.denoise_fn(xt, step_tensor, s)
-            diffusion_coefficient = (t * (1 - t)) ** 0.5
+            diffusion_coefficient = ((t * (1 - t)) ** 0.5) * self.sigma
 
             grad = 0
             if lpips_guidance:
@@ -213,12 +215,15 @@ class MultiScaleGaussianDiffusion(nn.Module):
         return traj
 
     def p_losses(self, x1, x0, t, s):
+        # Conditional Flow Matching with Schrodinger-Bridge variance schedule (paper eqs. 1-3):
+        #   x_t = (1-t) x0 + t x1 + sqrt(t(1-t)) * sigma * eps
+        #   u_t = x1 - x0 + sigma * eps * (1-2t) / (2 sqrt(t(1-t)))
         var = t * (1 - t)
-        rand = torch.randn_like(x0) * 0.35
-        xt = (1 - t) * x0 + t * x1 + rand * var.sqrt()
+        eps_scaled = torch.randn_like(x0) * self.sigma
+        xt = (1 - t) * x0 + t * x1 + eps_scaled * var.sqrt()
         dvar = (1 - 2 * t) / (2 * var.sqrt() + 1e-2)
         dvar = torch.where(dvar.abs() > 2, torch.full_like(dvar, 2.0), dvar)
-        label = x1 - x0 + rand * dvar
+        label = x1 - x0 + eps_scaled * dvar
         pred = self.denoise_fn(xt, t, s)
         if self.loss_type == 'l1':
             return F.l1_loss(pred, label)
@@ -235,10 +240,12 @@ class MultiScaleGaussianDiffusion(nn.Module):
         return self.p_losses(x_recon, x_orig, t, s)
 
     def fid_energy(self, y, t, s):
+        # Perturbed reference c = p_t^s(c | x0, x1), then -grad LPIPS(c, y) is the
+        # training-free guidance signal (paper eq. 5 / Algorithm 1).
         y.requires_grad_(True)
         x_orig, x_recon = self.data_list[s]
         var = t * (1 - t)
-        x_t = (1 - t) * x_orig + t * x_recon + torch.randn_like(x_orig) * var ** 0.5
+        x_t = (1 - t) * x_orig + t * x_recon + torch.randn_like(x_orig) * var ** 0.5 * self.sigma
         x_t = x_t.unsqueeze(0)
 
         with torch.enable_grad():

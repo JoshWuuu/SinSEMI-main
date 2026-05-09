@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--dim", default=160, type=int, help='widest channel dimension for conv blocks.')
     # Diffusion
     parser.add_argument("--scale_factor", default=1.4, type=float, help='downscaling step per scale.')
+    parser.add_argument("--sigma", default=0.35, type=float,
+                        help='Schrodinger-Bridge noise scale (paper: 0.35 for line pairs).')
     # Training
     parser.add_argument("--train_batch_size", default=32, type=int)
     parser.add_argument("--grad_accumulate", default=1, type=int)
@@ -46,7 +48,7 @@ def main():
     sched_milestones = [val * 1000 for val in args.sched_k_milestones]
     results_folder = os.path.join(args.results_folder, args.scope)
 
-    sizes, rescale_losses, scale_factor, n_scales = create_img_scales(
+    sizes, _, scale_factor, n_scales = create_img_scales(
         args.dataset_folder, args.image_name,
         scale_factor=args.scale_factor,
         create=True,
@@ -60,7 +62,7 @@ def main():
         denoise_fn=model,
         n_scales=n_scales,
         image_sizes=sizes,
-        scale_losses=rescale_losses,
+        sigma=args.sigma,
         loss_type='l2',
         device=device,
     ).to(device)
